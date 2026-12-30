@@ -13,6 +13,7 @@
 | `fetch_ttl_seconds`         | gauge     | -                      | Configured upstream fetch TTL in seconds (`0` = always fetch)                  |
 | `evictions_total`           | counter   | -                      | Idle mirrors evicted to keep the cache under `--cache-max-mb`                 |
 | `lfs_objects_total`         | counter   | `result`               | Cached git-LFS object lookups                                                 |
+| `lfs_duration_seconds`      | histogram | `phase`                | Time to first body bytes per GET or total time per shared download            |
 | `cache_outcome_total`       | counter   | `outcome`              | info/refs operations by outcome: served locally vs. fetched from upstream     |
 | `refresh_total`             | counter   | `result`               | Background refresh attempts per mirror, by result                             |
 | `auth_validations_total`    | counter   | `result`               | Per-request token validation calls                                            |
@@ -31,7 +32,12 @@ Label values:
   `rejected`. On `upstream_ops_total`: `ok` or `error`, once per operation after
   retries; an operation cancelled because the client went away or the proxy is
   shutting down is not counted. On `lfs_objects_total`:
-  `hit` (served from disk), `miss` (fetched from upstream, then cached), `error`.
+  `hit` (served from cache), `miss` (started or joined a fill), `error`
+  (including a failed body after HTTP 200), `cancelled` (body dropped early).
+  Cancelled bodies do not count toward `requests_total`.
+  On `lfs_duration_seconds`, `first_byte` measures time until the first
+  nonempty body chunk is ready, and `fill` measures one upstream download
+  including re-batch, verification and storage or time until failure.
   On `auth_validations_total`: `allow`, `deny`, `unavailable` (the endpoint
   failed, throttled, or answered something else), `saturated` (no call made: no
   `--auth-max-concurrent` slot freed up in time).
@@ -60,5 +66,6 @@ Notes:
 - `lfs_objects_total` and `auth_validations_total` carry no `repo` label: LFS
   objects are shared across repos, and junk credentials name arbitrary ones.
 - Local-vs-upstream share: `cached / sum without (outcome) (cache_outcome_total)`.
-- Histograms are observed on success only, with buckets from 50ms to 300s.
+- Git operation histograms record successes only. LFS timings include the
+  phases described above. Histogram buckets range from 50ms to 300s.
 

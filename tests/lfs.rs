@@ -23,6 +23,10 @@ use git_cache_proxy::lfs::{Lfs, LfsConfig};
 use git_cache_proxy::metrics::Metrics;
 use git_cache_proxy::server::{AppState, router};
 use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::Notify;
+use tokio::time::timeout;
+use tokio_util::io::ReaderStream;
 use tower::ServiceExt; // for `oneshot`
 
 mod helpers;
@@ -292,7 +296,106 @@ async fn batch_upstream_failure_returns_bad_gateway() {
     ));
 }
 
+#[tokio::test]
+async fn concurrent_readers_make_progress_before_the_cache_is_ready() {
+    let gate = Arc::new(Notify::new());
+    let (addr, batches) = spawn_upstream(Mode::Paused(gate.clone(), PAYLOAD)).await;
+    let cache = tempfile::tempdir().unwrap();
+    let metrics = Arc::new(Metrics::new());
+    let state = proxy_state(addr, cache.path(), metrics.clone());
+    let path = git_cache_proxy::repo::lfs_object_path(cache.path(), &oid_of(PAYLOAD));
+    let url = serve_proxy(state).await;
+    let client = reqwest::Client::new();
+
+    // Even the initiating request can disappear before the other runners arrive.
+    drop(read_prefix(&client, &url).await);
+    let (a, b, c, d) = tokio::join!(
+        read_prefix(&client, &url),
+        read_prefix(&client, &url),
+        read_prefix(&client, &url),
+        read_prefix(&client, &url),
+    );
+    assert!(!path.exists());
+    assert_eq!(1, batches.load(Ordering::SeqCst));
+    gate.notify_one();
+    for resp in [a, b, c, d] {
+        assert_eq!(&PAYLOAD[PREFIX..], resp.bytes().await.unwrap().as_ref());
+    }
+    assert_eq!(PAYLOAD, std::fs::read(path).unwrap());
+    assert_eq!(1, batches.load(Ordering::SeqCst));
+    assert_incoming_empty(cache.path());
+    let stats = metrics.gather();
+    assert!(stats.contains(r#"gitcacheproxy_lfs_duration_seconds_count{phase="fill"} 1"#));
+    assert!(stats.contains(r#"gitcacheproxy_lfs_duration_seconds_count{phase="first_byte"} 5"#));
+}
+
+#[tokio::test]
+async fn late_integrity_failure_truncates_every_stream_and_allows_retry() {
+    let gate = Arc::new(Notify::new());
+    let (addr, batches) = spawn_upstream(Mode::Paused(
+        gate.clone(),
+        b"the quick brown fox jumps over the lazy cat\n",
+    ))
+    .await;
+    let cache = tempfile::tempdir().unwrap();
+    let metrics = Arc::new(Metrics::new());
+    let url = serve_proxy(proxy_state(addr, cache.path(), metrics.clone())).await;
+    let client = reqwest::Client::new();
+    let a = read_prefix(&client, &url).await;
+    let b = read_prefix(&client, &url).await;
+    gate.notify_one();
+    assert!(a.bytes().await.is_err());
+    assert!(b.bytes().await.is_err());
+    assert!(
+        metrics
+            .gather()
+            .contains(r#"gitcacheproxy_lfs_objects_total{result="error"} 2"#)
+    );
+    assert!(!git_cache_proxy::repo::lfs_object_path(cache.path(), &oid_of(PAYLOAD)).exists());
+    assert_incoming_empty(cache.path());
+    let retry = read_prefix(&client, &url).await;
+    assert_eq!(2, batches.load(Ordering::SeqCst));
+    gate.notify_one();
+    assert!(retry.bytes().await.is_err());
+}
+
 // --- test helpers --------------------------------------------------------
+
+const PREFIX: usize = 12;
+
+async fn serve_proxy(state: AppState) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
+    format!(
+        "http://{addr}/{REPO}/info/lfs/objects/{}?size={}",
+        oid_of(PAYLOAD),
+        PAYLOAD.len()
+    )
+}
+
+async fn read_prefix(client: &reqwest::Client, url: &str) -> reqwest::Response {
+    timeout(Duration::from_secs(5), async {
+        let mut resp = client.get(url).send().await.unwrap();
+        assert_eq!(StatusCode::OK, resp.status());
+        assert_eq!(Some(PAYLOAD.len() as u64), resp.content_length());
+        let mut prefix = Vec::new();
+        while prefix.len() < PREFIX {
+            prefix.extend_from_slice(&resp.chunk().await.unwrap().unwrap());
+        }
+        assert_eq!(&PAYLOAD[..PREFIX], prefix);
+        resp
+    })
+    .await
+    .expect("client must receive data while the upstream is paused")
+}
+
+fn assert_incoming_empty(root: &std::path::Path) {
+    let dir = root
+        .join(git_cache_proxy::repo::LFS_OBJECTS_DIR)
+        .join(git_cache_proxy::lfs::INCOMING_DIR);
+    assert_eq!(0, dir.read_dir().unwrap().count());
+}
 
 const REPO: &str = "group/repo.git";
 const PAYLOAD: &[u8] = b"the quick brown fox jumps over the lazy dog\n";
@@ -302,9 +405,10 @@ const OBJECT_AUTH: &str = "X-Object-Auth: let-me-in";
 
 /// How the mock upstream serves object storage, exercising the success and failure
 /// paths (a corrupted object fails the integrity check; a missing one fails the GET).
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Mode {
     Ok,
+    Paused(Arc<Notify>, &'static [u8]),
     Corrupt,
     Missing,
 }
@@ -381,6 +485,15 @@ async fn upstream_handler(State(up): State<Upstream>, req: Request<Body>) -> Res
         }
         return match up.mode {
             Mode::Ok => (StatusCode::OK, PAYLOAD.to_vec()).into_response(),
+            Mode::Paused(gate, bytes) => {
+                let (mut writer, reader) = tokio::io::duplex(bytes.len());
+                tokio::spawn(async move {
+                    writer.write_all(&bytes[..PREFIX]).await.unwrap();
+                    gate.notified().await;
+                    let _ = writer.write_all(&bytes[PREFIX..]).await;
+                });
+                Body::from_stream(ReaderStream::new(reader)).into_response()
+            }
             Mode::Corrupt => (StatusCode::OK, b"tampered".to_vec()).into_response(),
             Mode::Missing => (StatusCode::NOT_FOUND, "gone").into_response(),
         };
@@ -419,14 +532,17 @@ fn proxy_state(addr: SocketAddr, cache: &std::path::Path, metrics: Arc<Metrics>)
     };
     AppState {
         cache: Arc::new(GitCache::new(cfg, metrics.clone(), Some(idx.clone()))),
-        lfs: Arc::new(Lfs::new(
-            LfsConfig {
-                upstream_base: upstream.clone(),
-                cache_root: cache.to_path_buf(),
-                upstream_auth_header: None,
-            },
-            Some(idx),
-        )),
+        lfs: Arc::new(
+            Lfs::new(
+                LfsConfig {
+                    upstream_base: upstream.clone(),
+                    cache_root: cache.to_path_buf(),
+                    upstream_auth_header: None,
+                },
+                Some(idx),
+            )
+            .with_fill_limit(1, metrics.clone()),
+        ),
         upstream_base: upstream,
         cache_root: cache.to_path_buf(),
         auth: Arc::new(Auth::anonymous()),

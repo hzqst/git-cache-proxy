@@ -127,14 +127,17 @@ async fn main() -> Result<()> {
     )
     .await;
 
-    let lfs = Arc::new(lfs::Lfs::new(
-        lfs::LfsConfig {
-            upstream_base: upstream_base.clone(),
-            cache_root: cfg.cache_root.clone(),
-            upstream_auth_header,
-        },
-        index.clone(),
-    ));
+    let lfs = Arc::new(
+        lfs::Lfs::new(
+            lfs::LfsConfig {
+                upstream_base: upstream_base.clone(),
+                cache_root: cfg.cache_root.clone(),
+                upstream_auth_header,
+            },
+            index.clone(),
+        )
+        .with_fill_limit(cfg.max_concurrent_requests, metrics.clone()),
+    );
 
     let state = server::AppState {
         cache: cache.clone(),

@@ -7,9 +7,12 @@
 //!   POST <repo>/git-upload-pack                    -> packfile (streamed)
 //!   anything git-receive-pack                      -> 403 (read-only)
 
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll, ready};
+use std::time::Instant;
 
 use axum::body::{Body, Bytes};
 use axum::extract::State;
@@ -18,12 +21,13 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Router};
+use tokio::io::{AsyncRead, ReadBuf};
 use tower::limit::GlobalConcurrencyLimitLayer;
 
 use crate::auth;
 use crate::config::UpstreamCredential;
 use crate::git::{GitCache, is_auth_failure, upstream_failure_logged};
-use crate::lfs::{Lfs, Outcome};
+use crate::lfs::{Follower, Lfs, OpenError, Outcome};
 use crate::metrics::{LfsResult, Metrics, RequestKind, Status};
 use crate::repo;
 
@@ -382,46 +386,89 @@ async fn lfs_object(
     size: Option<u64>,
     cred: Option<&str>,
 ) -> Response {
-    match st.lfs.ensure_object(&repo_name, &oid, size, cred).await {
-        Ok((path, outcome)) => {
-            st.metrics.record_lfs(match outcome {
-                Outcome::Hit => LfsResult::Hit,
-                Outcome::Miss => LfsResult::Miss,
-            });
-            match lfs_file_response(&path).await {
-                Ok(resp) => {
-                    st.metrics
-                        .record_request(RequestKind::LfsObject, Status::Ok, "-");
-                    resp
-                }
-                Err(e) => {
-                    st.metrics
-                        .record_request(RequestKind::LfsObject, Status::Error, "-");
-                    tracing::warn!(oid = %oid, error = %e, "serve cached lfs object failed");
-                    err(StatusCode::INTERNAL_SERVER_ERROR, "serve lfs object failed")
-                }
-            }
+    let start = Instant::now();
+    match st.lfs.open_object(&repo_name, &oid, size, cred).await {
+        Ok((reader, outcome)) => {
+            let len = reader.size;
+            let body = LfsBody {
+                reader,
+                remaining: len,
+                start,
+                metrics: st.metrics,
+                result: match outcome {
+                    Outcome::Hit => LfsResult::Hit,
+                    Outcome::Miss => LfsResult::Miss,
+                },
+            };
+            let stream = tokio_util::io::ReaderStream::with_capacity(body, 64 * 1024);
+            Response::builder()
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .header(header::CONTENT_LENGTH, len)
+                .body(Body::from_stream(stream))
+                .expect("valid response")
         }
-        Err(e) => {
+        Err(OpenError::Cached(e)) => {
+            st.metrics.record_lfs(LfsResult::Error);
+            st.metrics
+                .record_request(RequestKind::LfsObject, Status::Error, "-");
+            tracing::warn!(oid = %oid, error = %e, "serve cached lfs object failed");
+            err(StatusCode::INTERNAL_SERVER_ERROR, "serve lfs object failed")
+        }
+        Err(OpenError::Fetch(e)) => {
             st.metrics.record_lfs(LfsResult::Error);
             st.metrics
                 .record_request(RequestKind::LfsObject, Status::UpstreamError, "-");
-            tracing::warn!(oid = %oid, error = %e, "lfs object fetch failed");
+            tracing::debug!(oid = %oid, error = %e, "lfs object unavailable");
             err(StatusCode::BAD_GATEWAY, "upstream lfs object fetch failed")
         }
     }
 }
 
-/// Stream a cached LFS object file to the client with its length.
-async fn lfs_file_response(path: &Path) -> std::io::Result<Response> {
-    let file = tokio::fs::File::open(path).await?;
-    let len = file.metadata().await?.len();
-    let stream = tokio_util::io::ReaderStream::new(file);
-    Ok(Response::builder()
-        .header(header::CONTENT_TYPE, "application/octet-stream")
-        .header(header::CONTENT_LENGTH, len)
-        .body(Body::from_stream(stream))
-        .expect("valid response"))
+// Headers can already be on the wire when verification fails. Account for
+// the body outcome instead of counting every response as a successful GET.
+struct LfsBody {
+    reader: Follower,
+    remaining: u64,
+    start: Instant,
+    metrics: Arc<Metrics>,
+    result: LfsResult,
+}
+
+impl AsyncRead for LfsBody {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        if let Err(e) = ready!(Pin::new(&mut self.reader).poll_read(cx, buf)) {
+            self.result = LfsResult::Error;
+            return Poll::Ready(Err(e));
+        }
+        let n = (buf.filled().len() - before) as u64;
+        if n > 0 && self.remaining == self.reader.size {
+            self.metrics
+                .record_lfs_first_byte(self.start.elapsed().as_secs_f64());
+        }
+        self.remaining -= n;
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl Drop for LfsBody {
+    fn drop(&mut self) {
+        let status = match self.result {
+            LfsResult::Error => Status::UpstreamError,
+            _ if self.remaining != 0 => {
+                self.metrics.record_lfs_cancelled();
+                return;
+            }
+            _ => Status::Ok,
+        };
+        self.metrics.record_lfs(self.result);
+        self.metrics
+            .record_request(RequestKind::LfsObject, status, "-");
+    }
 }
 
 /// Whether an LFS batch request asks to upload (write). Best-effort: an unparsable

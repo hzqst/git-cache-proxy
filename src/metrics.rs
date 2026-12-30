@@ -187,9 +187,10 @@ pub struct Metrics {
     /// `evictions_total` - idle mirrors evicted to keep the cache under the cap.
     evictions: IntCounter,
     /// `lfs_objects_total{result}` - cached git-LFS object lookups; result = hit
-    /// (served from disk) | miss (fetched from upstream, then cached) | error. No
+    /// (served from disk) | miss (followed a fill) | error | cancelled. No
     /// `repo` label: objects are content-addressed and shared across repos.
     lfs_objects: IntCounterVec,
+    lfs_duration: HistogramVec,
     /// `cache_outcome_total{outcome}` - info/refs operations by outcome: cloned
     /// (first mirror of a repo) | fetched (refresh from upstream) | cached (served
     /// from the local mirror, no upstream call). Recorded once per advertisement,
@@ -262,9 +263,18 @@ impl Metrics {
         let lfs_objects = IntCounterVec::new(
             Opts::new(
                 "gitcacheproxy_lfs_objects_total",
-                "Cached git-LFS object lookups (hit/miss/error)",
+                "Cached git-LFS object lookups (hit/miss/error/cancelled)",
             ),
             &["result"],
+        )
+        .expect("valid metric");
+        let lfs_duration = HistogramVec::new(
+            HistogramOpts::new(
+                "gitcacheproxy_lfs_duration_seconds",
+                "Time to first LFS body bytes per request or to fill an object per download",
+            )
+            .buckets(DURATION_BUCKETS.to_vec()),
+            &["phase"],
         )
         .expect("valid metric");
         let cache_outcome = IntCounterVec::new(
@@ -339,6 +349,9 @@ impl Metrics {
             .register(Box::new(lfs_objects.clone()))
             .expect("register lfs_objects");
         registry
+            .register(Box::new(lfs_duration.clone()))
+            .expect("register lfs_duration");
+        registry
             .register(Box::new(cache_outcome.clone()))
             .expect("register cache_outcome");
         registry
@@ -366,6 +379,7 @@ impl Metrics {
             fetch_ttl_seconds,
             evictions,
             lfs_objects,
+            lfs_duration,
             cache_outcome,
             refresh,
             auth_validations,
@@ -412,6 +426,22 @@ impl Metrics {
     /// Record a cached LFS object lookup (hit / miss / error).
     pub fn record_lfs(&self, result: LfsResult) {
         self.lfs_objects.with_label_values(&[result.as_str()]).inc();
+    }
+
+    pub(crate) fn record_lfs_cancelled(&self) {
+        self.lfs_objects.with_label_values(&["cancelled"]).inc();
+    }
+
+    pub(crate) fn record_lfs_first_byte(&self, seconds: f64) {
+        self.lfs_duration
+            .with_label_values(&["first_byte"])
+            .observe(seconds);
+    }
+
+    pub(crate) fn record_lfs_fill(&self, seconds: f64) {
+        self.lfs_duration
+            .with_label_values(&["fill"])
+            .observe(seconds);
     }
 
     /// Record the outcome of an info/refs operation (cloned / fetched / cached) -

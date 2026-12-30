@@ -184,10 +184,22 @@ POST <repo>/info/lfs/objects/batch
   -> forward to upstream, then rewrite each object's download URL back to this
      proxy so the object fetch is cached here
 GET  <repo>/info/lfs/objects/<oid>
-  -> serve from the on-disk cache, or on a miss fetch it from upstream once
-     (verify sha256 == oid, store), then serve
+  -> serve a cached file or follow the shared download for this oid
 anything with operation=upload  -> 403 (read-only)
 ```
+
+On a miss, one background task writes a temporary file and computes SHA-256
+as it reads. Readers start at offset zero and wait only when they catch up
+with the flushed prefix. A slow reader cannot block the writer or its peers.
+The download continues if every reader disconnects. The same numeric limit
+as `--max-concurrent-requests` separately bounds background downloads. An
+upstream read idle for 30 seconds fails the transfer.
+
+Readers can receive an unverified prefix. The proxy withholds the last chunk
+until the size and SHA-256 match and the file has been renamed into the cache.
+An upstream failure before streaming yields HTTP 502. After headers have been
+sent, the proxy aborts the body short of its declared length. Failed downloads
+leave no cache entry and a later request can start a new fill.
 
 Objects are content-addressed and immutable, so a cached object is never stale and
 is shared across every repo that references the same oid; the first fetch across the
