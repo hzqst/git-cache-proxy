@@ -359,6 +359,113 @@ async fn late_integrity_failure_truncates_every_stream_and_allows_retry() {
     assert!(retry.bytes().await.is_err());
 }
 
+#[tokio::test]
+async fn wrong_length_after_a_prefix_never_completes_the_response() {
+    for bytes in [
+        &PAYLOAD[..PREFIX],
+        b"the quick brown fox jumps over the lazy dogs\n",
+    ] {
+        let gate = Arc::new(Notify::new());
+        let (addr, _) = spawn_upstream(Mode::Paused(gate.clone(), bytes)).await;
+        let cache = tempfile::tempdir().unwrap();
+        let url = serve_proxy(proxy_state(addr, cache.path(), Arc::new(Metrics::new()))).await;
+        let resp = read_prefix(&reqwest::Client::new(), &url).await;
+        gate.notify_one();
+        assert!(resp.bytes().await.is_err());
+        assert!(!git_cache_proxy::repo::lfs_object_path(cache.path(), &oid_of(PAYLOAD)).exists());
+        assert_incoming_empty(cache.path());
+    }
+}
+
+#[tokio::test]
+async fn disconnected_reader_leaves_a_fill_that_outlives_the_request() {
+    let gate = Arc::new(Notify::new());
+    let (addr, batches) = spawn_upstream(Mode::Paused(gate.clone(), PAYLOAD)).await;
+    let cache = tempfile::tempdir().unwrap();
+    let metrics = Arc::new(Metrics::new());
+    let state = proxy_state(addr, cache.path(), metrics.clone());
+    let oid = oid_of(PAYLOAD);
+    let uri = format!("/{REPO}/info/lfs/objects/{oid}?size={}", PAYLOAD.len());
+    let resp = object_get(state.clone(), &uri, None).await;
+    assert_eq!(StatusCode::OK, resp.status());
+    drop(resp);
+    assert!(
+        metrics
+            .gather()
+            .contains(r#"gitcacheproxy_lfs_objects_total{result="cancelled"} 1"#)
+    );
+    gate.notify_one();
+    // No size means this cannot start another cold fill.
+    let (path, _) = state
+        .lfs
+        .ensure_object(REPO, &oid, None, None)
+        .await
+        .unwrap();
+    assert_eq!(PAYLOAD, std::fs::read(path).unwrap());
+    assert_eq!(1, batches.load(Ordering::SeqCst));
+    assert_incoming_empty(cache.path());
+}
+
+#[tokio::test]
+async fn slow_reader_can_start_after_the_writer_renames_the_file() {
+    let gate = Arc::new(Notify::new());
+    let (addr, batches) = spawn_upstream(Mode::Paused(gate.clone(), PAYLOAD)).await;
+    let cache = tempfile::tempdir().unwrap();
+    let state = proxy_state(addr, cache.path(), Arc::new(Metrics::new()));
+    let oid = oid_of(PAYLOAD);
+    let uri = format!("/{REPO}/info/lfs/objects/{oid}?size={}", PAYLOAD.len());
+    let slow = object_get(state.clone(), &uri, None).await;
+    let fast = object_get(state, &uri, None).await;
+    gate.notify_one();
+    assert_eq!(PAYLOAD, body_bytes(fast).await);
+    assert_incoming_empty(cache.path());
+    assert_eq!(PAYLOAD, body_bytes(slow).await);
+    assert_eq!(1, batches.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn idle_upstream_fails_the_body_and_cleans_up() {
+    let (addr, _) = spawn_upstream(Mode::Paused(Arc::new(Notify::new()), PAYLOAD)).await;
+    let cache = tempfile::tempdir().unwrap();
+    let state = proxy_state(addr, cache.path(), Arc::new(Metrics::new()));
+    let oid = oid_of(PAYLOAD);
+    let uri = format!("/{REPO}/info/lfs/objects/{oid}?size={}", PAYLOAD.len());
+    let resp = object_get(state, &uri, None).await;
+    assert_eq!(StatusCode::OK, resp.status());
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX);
+    assert!(
+        timeout(Duration::from_secs(5), body)
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert!(!git_cache_proxy::repo::lfs_object_path(cache.path(), &oid).exists());
+    assert_incoming_empty(cache.path());
+}
+
+#[tokio::test]
+async fn empty_object_is_verified_before_returning_success() {
+    let (addr, _) = spawn_upstream(Mode::Empty).await;
+    let cache = tempfile::tempdir().unwrap();
+    let state = proxy_state(addr, cache.path(), Arc::new(Metrics::new()));
+    for (oid, status) in [
+        (oid_of(PAYLOAD), StatusCode::BAD_GATEWAY),
+        (oid_of(b""), StatusCode::OK),
+    ] {
+        let uri = format!("/{REPO}/info/lfs/objects/{oid}?size=0");
+        let resp = object_get(state.clone(), &uri, None).await;
+        assert_eq!(status, resp.status());
+        assert_eq!(
+            status.is_success(),
+            git_cache_proxy::repo::lfs_object_path(cache.path(), &oid).exists()
+        );
+    }
+    assert_incoming_empty(cache.path());
+}
+
 // --- test helpers --------------------------------------------------------
 
 const PREFIX: usize = 12;
@@ -408,6 +515,7 @@ const OBJECT_AUTH: &str = "X-Object-Auth: let-me-in";
 #[derive(Clone)]
 enum Mode {
     Ok,
+    Empty,
     Paused(Arc<Notify>, &'static [u8]),
     Corrupt,
     Missing,
@@ -485,6 +593,7 @@ async fn upstream_handler(State(up): State<Upstream>, req: Request<Body>) -> Res
         }
         return match up.mode {
             Mode::Ok => (StatusCode::OK, PAYLOAD.to_vec()).into_response(),
+            Mode::Empty => Body::empty().into_response(),
             Mode::Paused(gate, bytes) => {
                 let (mut writer, reader) = tokio::io::duplex(bytes.len());
                 tokio::spawn(async move {
