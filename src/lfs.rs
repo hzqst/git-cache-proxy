@@ -13,25 +13,28 @@
 //!     -> forward to upstream, then rewrite every download href to point back here
 //!        (`<repo>/info/lfs/objects/<oid>`) so the object fetch is cached.
 //!   GET <repo>/info/lfs/objects/<oid>
-//!     -> serve from the on-disk cache (content-addressed by oid), or on a miss fetch
-//!        it once (re-batch for a fresh authorized URL, download, verify sha256 ==
-//!        oid, store) then serve. Objects are immutable, so a cached object is never
-//!        stale and is shared across every repo that references the same oid.
+//!     -> serve a cached object or follow the shared download for this oid.
+//!        Only a verified object is published in the content-addressed cache.
 
-use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::Mutex;
+use tokio::sync::{Semaphore, watch};
+
+mod flight;
+pub(crate) use flight::Follower;
+use flight::{Flight, Flights, Progress, TempFile};
 
 use crate::evict::CacheIndex;
+use crate::metrics::Metrics;
 use crate::repo;
 
 /// The git-LFS batch API content type, sent and expected on the batch endpoint.
@@ -47,6 +50,11 @@ pub const INCOMING_DIR: &str = ".incoming";
 pub enum Outcome {
     Hit,
     Miss,
+}
+
+pub(crate) enum OpenError {
+    Cached(io::Error),
+    Fetch(anyhow::Error),
 }
 
 #[derive(Clone)]
@@ -69,6 +77,7 @@ pub struct DownloadGrant {
     pub expires_in: Option<Duration>,
 }
 
+#[derive(Clone)]
 pub struct Lfs {
     cfg: LfsConfig,
     /// One shared client (connection pooling) using rustls+ring - no native-tls, so
@@ -77,20 +86,16 @@ pub struct Lfs {
     /// Present only when a cache cap is configured; cached objects are recorded here
     /// so they share the mirrors' byte budget and LRU eviction.
     index: Option<Arc<CacheIndex>>,
-    /// Per-oid single-flight: collapses a burst of concurrent misses for one object
-    /// into a single upstream download. Only populated on a miss (a hit returns
-    /// before locking), so it holds at most one entry per distinct object fetched
-    /// since startup - each tiny, and never on the hot cached path.
-    slots: Mutex<HashMap<String, Arc<Mutex<()>>>>,
-    /// Names the per-download temp file the object is streamed to before its atomic
-    /// rename into the content-addressed cache path.
-    tmp_counter: AtomicU64,
+    slots: Flights,
+    permits: Option<Arc<Semaphore>>,
+    metrics: Option<Arc<Metrics>>,
 }
 
 impl Lfs {
     pub fn new(cfg: LfsConfig, index: Option<Arc<CacheIndex>>) -> Self {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(30))
+            .read_timeout(Duration::from_secs(30))
             // Bulk object streams each get their own connection rather than
             // sharing one HTTP/2 connection's flow-control window.
             .http1_only()
@@ -100,9 +105,17 @@ impl Lfs {
             cfg,
             client,
             index,
-            slots: Mutex::new(HashMap::new()),
-            tmp_counter: AtomicU64::new(0),
+            slots: Flights::default(),
+            permits: None,
+            metrics: None,
         }
+    }
+
+    /// Bound detached fills independently of HTTP request lifetimes. Zero is unlimited.
+    pub fn with_fill_limit(mut self, limit: usize, metrics: Arc<Metrics>) -> Self {
+        self.permits = (limit != 0).then(|| Arc::new(Semaphore::new(limit)));
+        self.metrics = Some(metrics);
+        self
     }
 
     /// Proxy a client batch request to upstream and rewrite the download hrefs so the
@@ -139,20 +152,96 @@ impl Lfs {
         cred: Option<&str>,
     ) -> Result<(PathBuf, Outcome)> {
         let path = repo::lfs_object_path(&self.cfg.cache_root, oid);
-        if self.cached(&path).await {
+        if let Some(mut flight) = self.lookup(repo, oid, size, cred, &path).await? {
+            flight.wait_until_cached().await?;
+            return Ok((path, Outcome::Miss));
+        }
+        Ok((path, Outcome::Hit))
+    }
+
+    /// Start serving as soon as the first prefix is readable.
+    pub(crate) async fn open_object(
+        &self,
+        repo: &str,
+        oid: &str,
+        size: Option<u64>,
+        cred: Option<&str>,
+    ) -> Result<(Follower, Outcome), OpenError> {
+        let path = repo::lfs_object_path(&self.cfg.cache_root, oid);
+        match self
+            .lookup(repo, oid, size, cred, &path)
+            .await
+            .map_err(OpenError::Fetch)?
+        {
+            Some(flight) => flight
+                .follow(&path)
+                .await
+                .map(|reader| (reader, Outcome::Miss))
+                .map_err(|e| OpenError::Fetch(e.into())),
+            None => Follower::cached(&path)
+                .await
+                .map(|reader| (reader, Outcome::Hit))
+                .map_err(OpenError::Cached),
+        }
+    }
+
+    async fn lookup(
+        &self,
+        repo: &str,
+        oid: &str,
+        size: Option<u64>,
+        cred: Option<&str>,
+        path: &Path,
+    ) -> Result<Option<Flight>> {
+        if self.cached(path).await {
             self.touch(oid);
-            return Ok((path, Outcome::Hit));
+            return Ok(None);
         }
-        // Serialize concurrent misses for the same oid onto one download.
-        let slot = self.slot(oid).await;
-        let _guard = slot.lock().await;
-        if self.cached(&path).await {
-            self.touch(oid); // another task fetched it while we waited on the lock
-            return Ok((path, Outcome::Hit));
-        }
-        let size = size.context("cache miss without an object size")?;
-        self.fetch_object(repo, oid, size, &path, cred).await?;
-        Ok((path, Outcome::Miss))
+        let (flight, owner) = self.slots.register(&self.cfg.cache_root, oid, size)?;
+        let Some((slot, tx)) = owner else {
+            return Ok(Some(flight));
+        };
+        // Wait in the cancellable request, never queue unbounded detached tasks.
+        let permit = if let Some(permits) = &self.permits {
+            Some(permits.clone().acquire_owned().await?)
+        } else {
+            None
+        };
+        let lfs = self.clone();
+        let repo = repo.to_owned();
+        let oid = oid.to_owned();
+        let cred = cred.map(str::to_owned);
+        let download = flight.clone();
+        // Dropping the first HTTP body must not cancel a fill or strand waiters.
+        tokio::spawn(async move {
+            let _permit = permit;
+            let path = repo::lfs_object_path(&lfs.cfg.cache_root, &oid);
+            // The previous fill could have retired between the fast path and registration.
+            let result = if lfs.cached(&path).await {
+                lfs.touch(&oid);
+                Ok(())
+            } else {
+                let start = Instant::now();
+                let result = lfs
+                    .fetch_object(&repo, &oid, cred.as_deref(), &download, &tx)
+                    .await;
+                if let Some(metrics) = &lfs.metrics {
+                    metrics.record_lfs_fill(start.elapsed().as_secs_f64());
+                }
+                result
+            };
+            drop(slot);
+            match result {
+                Ok(()) => {
+                    tx.send_replace(Progress::Complete);
+                }
+                Err(e) => {
+                    tracing::warn!(oid = %oid, error = %e, "lfs object fetch failed");
+                    tx.send_replace(Progress::Failed);
+                }
+            }
+        });
+        Ok(Some(flight))
     }
 
     async fn cached(&self, path: &Path) -> bool {
@@ -165,43 +254,55 @@ impl Lfs {
         }
     }
 
-    /// Download one object from upstream into the cache: re-batch for a fresh,
-    /// authorized download URL (the batch JWT is short-lived, so it is fetched per
-    /// download, never cached), stream it to a temp file, verify the content hashes
-    /// to `oid`, then atomically move it into place.
     async fn fetch_object(
         &self,
         repo: &str,
         oid: &str,
-        size: u64,
-        final_path: &Path,
         cred: Option<&str>,
+        flight: &Flight,
+        tx: &watch::Sender<Progress>,
     ) -> Result<()> {
-        let (href, headers) = self.download_action(repo, oid, size, cred).await?;
-        let tmp = self.tmp_path().await?;
-        if let Err(e) = self.download_to_file(&href, headers, &tmp).await {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(e);
+        let (href, headers) = self.download_action(repo, oid, flight.size, cred).await?;
+        let mut resp = self
+            .client
+            .get(href)
+            .headers(headers)
+            .send()
+            .await
+            .context("send lfs download")?
+            .error_for_status()
+            .context("lfs download http status")?;
+        if resp.content_length().is_some_and(|n| n != flight.size) {
+            bail!("unexpected upstream lfs object length");
         }
-        let got = sha256_file(tmp.clone()).await?;
-        if got != oid {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            bail!("lfs object {oid} failed integrity check (upstream returned {got})");
-        }
-        if let Some(parent) = final_path.parent() {
-            tokio::fs::create_dir_all(parent)
+        let (tmp, mut file) = TempFile::create(&flight.tmp).await?;
+        let mut written = 0u64;
+        let mut hash = Sha256::new();
+        while let Some(chunk) = resp.chunk().await.context("read lfs object chunk")? {
+            if chunk.len() as u64 > flight.size - written {
+                bail!("upstream lfs object too long");
+            }
+            file.write_all(&chunk)
                 .await
-                .context("create lfs shard dir")?;
+                .context("write lfs object chunk")?;
+            hash.update(&chunk);
+            written += chunk.len() as u64;
+            // Tokio may still have a blocking write outstanding after write_all.
+            // Keep the last chunk private until validation and rename succeed.
+            if written < flight.size {
+                file.flush().await.context("flush lfs prefix")?;
+                tx.send_replace(Progress::Writing(written));
+            }
         }
-        let bytes = tokio::fs::metadata(&tmp)
-            .await
-            .map(|m| m.len())
-            .unwrap_or(0);
-        tokio::fs::rename(&tmp, final_path)
-            .await
-            .context("store lfs object")?;
+        file.flush().await.context("flush lfs object")?;
+        drop(file);
+        if written != flight.size || digest_hex(hash) != oid {
+            bail!("lfs object {oid} failed integrity check");
+        }
+        let path = repo::lfs_object_path(&self.cfg.cache_root, oid);
+        tmp.commit(&path).await?;
         if let Some(idx) = &self.index {
-            idx.record_blob(&repo::lfs_object_key(oid), bytes);
+            idx.record_blob(&repo::lfs_object_key(oid), written);
         }
         Ok(())
     }
@@ -254,53 +355,6 @@ impl Lfs {
             .error_for_status()
             .context("lfs batch http status")?;
         Ok(resp.bytes().await.context("read lfs batch body")?.to_vec())
-    }
-
-    /// Stream an object href to `out`, sending the batch-supplied `headers`. reqwest
-    /// follows redirects (LFS hrefs commonly redirect to object storage) and drops the
-    /// auth header on a cross-host hop.
-    async fn download_to_file(&self, url: &str, headers: HeaderMap, out: &Path) -> Result<()> {
-        let mut resp = self
-            .client
-            .get(url)
-            .headers(headers)
-            .send()
-            .await
-            .context("send lfs download")?
-            .error_for_status()
-            .context("lfs download http status")?;
-        let mut file = tokio::fs::File::create(out)
-            .await
-            .context("create lfs temp file")?;
-        while let Some(chunk) = resp.chunk().await.context("read lfs object chunk")? {
-            file.write_all(&chunk)
-                .await
-                .context("write lfs object chunk")?;
-        }
-        file.flush().await.context("flush lfs object")?;
-        Ok(())
-    }
-
-    async fn tmp_path(&self) -> Result<PathBuf> {
-        let dir = self
-            .cfg
-            .cache_root
-            .join(repo::LFS_OBJECTS_DIR)
-            .join(INCOMING_DIR);
-        tokio::fs::create_dir_all(&dir)
-            .await
-            .context("create lfs incoming dir")?;
-        let n = self.tmp_counter.fetch_add(1, Ordering::Relaxed);
-        Ok(dir.join(format!("{}-{n}", std::process::id())))
-    }
-
-    async fn slot(&self, oid: &str) -> Arc<Mutex<()>> {
-        self.slots
-            .lock()
-            .await
-            .entry(oid.to_string())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
     }
 }
 
@@ -400,32 +454,12 @@ fn parse_header_line(line: &str) -> Option<(HeaderName, HeaderValue)> {
     Some((name, value))
 }
 
-/// Hex-encoded sha256 of a file, computed on the blocking pool (the object can be
-/// large, and this runs off the request's async path).
-async fn sha256_file(path: PathBuf) -> Result<String> {
-    tokio::task::spawn_blocking(move || -> Result<String> {
-        use std::io::Read;
-
-        use sha2::{Digest, Sha256};
-
-        let mut f = std::fs::File::open(&path).context("open lfs object to hash")?;
-        let mut hasher = Sha256::new();
-        let mut buf = [0u8; 64 * 1024];
-        loop {
-            let n = f.read(&mut buf).context("read lfs object to hash")?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-        }
-        let mut hex = String::with_capacity(64);
-        for b in hasher.finalize() {
-            let _ = write!(hex, "{b:02x}");
-        }
-        Ok(hex)
-    })
-    .await
-    .context("join sha256 task")?
+fn digest_hex(hash: Sha256) -> String {
+    let mut hex = String::with_capacity(64);
+    for byte in hash.finalize() {
+        write!(hex, "{byte:02x}").expect("write digest to string");
+    }
+    hex
 }
 
 #[cfg(test)]
@@ -581,23 +615,15 @@ mod tests {
         assert!(parse_header_line("not a header").is_none());
     }
 
-    #[tokio::test]
-    async fn sha256_matches_known_vectors() {
-        // The well-known empty and "abc" sha256 digests.
-        let dir = std::env::temp_dir();
-        let empty = dir.join(format!("gcp-lfs-empty-{}", std::process::id()));
-        tokio::fs::write(&empty, b"").await.unwrap();
+    #[test]
+    fn sha256_matches_known_vectors() {
         assert_eq!(
-            sha256_file(empty.clone()).await.unwrap(),
+            digest_hex(Sha256::new()),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
-        let abc = dir.join(format!("gcp-lfs-abc-{}", std::process::id()));
-        tokio::fs::write(&abc, b"abc").await.unwrap();
         assert_eq!(
-            sha256_file(abc.clone()).await.unwrap(),
+            digest_hex(Sha256::new().chain_update(b"abc")),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
-        let _ = tokio::fs::remove_file(&empty).await;
-        let _ = tokio::fs::remove_file(&abc).await;
     }
 }
